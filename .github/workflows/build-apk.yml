@@ -31,9 +31,33 @@ jobs:
           fi
           unzip -q "$RUNNER_TEMP/$ZIP_NAME" -d "$RUNNER_TEMP/extraido"
           rm "$RUNNER_TEMP/$ZIP_NAME"
+          # zip dentro de zip: se nao ha pasta Assets mas ha um .zip dentro, abre o de dentro
+          INNER=$(find "$RUNNER_TEMP/extraido" -maxdepth 2 -type f -name '*.zip' | head -n 1)
+          if [ -n "$INNER" ] && [ -z "$(find "$RUNNER_TEMP/extraido" -type d -name Assets -not -path '*/Assets/*' | head -n 1)" ]; then
+            echo "Zip dentro de zip: abrindo $INNER"
+            unzip -q "$INNER" -d "$RUNNER_TEMP/extraido_interno"
+            rm -rf "$RUNNER_TEMP/extraido"
+            mv "$RUNNER_TEMP/extraido_interno" "$RUNNER_TEMP/extraido"
+          fi
           VERSION_FILE=$(find "$RUNNER_TEMP/extraido" -path '*ProjectSettings/ProjectVersion.txt' | head -n 1)
-          test -n "$VERSION_FILE" || { echo "ProjectVersion.txt nao encontrado"; exit 1; }
-          PROJ=$(dirname "$(dirname "$VERSION_FILE")")
+          if [ -n "$VERSION_FILE" ]; then
+            PROJ=$(dirname "$(dirname "$VERSION_FILE")")
+          else
+            echo "ProjectVersion.txt nao encontrado. Estrutura do zip (ate 3 niveis):"
+            find "$RUNNER_TEMP/extraido" -maxdepth 3 | head -40
+            PROJ=""
+            FIRST=""
+            while IFS= read -r a; do
+              d=$(dirname "$a")
+              [ -z "$FIRST" ] && FIRST="$d"
+              if [ -d "$d/ProjectSettings" ]; then PROJ="$d"; break; fi
+            done < <(find "$RUNNER_TEMP/extraido" -type d -name Assets -not -path '*/Assets/*')
+            PROJ=${PROJ:-$FIRST}
+            test -n "$PROJ" || { echo "ERRO: nao achei a pasta Assets dentro do zip"; exit 1; }
+            echo "Usando como projeto: $PROJ (criando ProjectVersion.txt com a versao 2020.3.7f1)"
+            mkdir -p "$PROJ/ProjectSettings"
+            printf 'm_EditorVersion: 2020.3.7f1\n' > "$PROJ/ProjectSettings/ProjectVersion.txt"
+          fi
           mv "$PROJ" "$GITHUB_WORKSPACE/project"
           rm -rf "$GITHUB_WORKSPACE/project/Library" "$GITHUB_WORKSPACE/project/obj" "$GITHUB_WORKSPACE/project/.vs"
           cat "$GITHUB_WORKSPACE/project/ProjectSettings/ProjectVersion.txt"
@@ -1150,6 +1174,7 @@ jobs:
         if: failure()
         run: |
           LOG=$(ls -t "$GITHUB_WORKSPACE"/Logs/build-apk-*.log 2>/dev/null | head -1)
+          if [ -z "$LOG" ]; then echo "Sem log do Unity: o build falhou antes de o Unity rodar. Veja o passo vermelho acima."; exit 0; fi
           echo "Log: $LOG"
           echo "--- total de erros CS: $(grep -cE 'error CS[0-9]+' "$LOG")  (cada erro aparece ~3x)"
           grep -oE "error CS[0-9]+" "$LOG" | sort | uniq -c | sort -rn | head -15
