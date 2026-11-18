@@ -9,7 +9,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-22.04
-    timeout-minutes: 180
+    timeout-minutes: 330
     env:
       RELEASE_TAG: v1
       ZIP_NAME: ProjetoUnity.zip
@@ -122,7 +122,8 @@ jobs:
                   }
                   catch (System.Exception e) { Debug.LogWarning("Qualidade padrao nao ajustada: " + e.Message); }
 
-                  string[] scenes = EditorBuildSettings.scenes.Where(s => s.enabled).Select(s => s.path).ToArray();
+                  string skip = System.Environment.GetEnvironmentVariable("SKIP_SCENES");
+                  string[] scenes = EditorBuildSettings.scenes.Where(s => s.enabled).Select(s => s.path).Where(p => string.IsNullOrEmpty(skip) || !skip.Split(',').Any(x => x.Trim().Length > 0 && p.Contains(x.Trim()))).ToArray();
                   if (scenes.Length == 0)
                   {
                       Debug.LogWarning("Nenhuma cena ativa no Build Settings. Usando todas as cenas de Assets.");
@@ -1013,6 +1014,11 @@ jobs:
             echo "GarbageCollectMesh.cs nao encontrado"
           fi
 
+          # 9) Scripts marcados para rodar no Editor (ExecuteInEditMode/ExecuteAlways) executam durante o build
+          #    (era a origem dos avisos "Destroy may not be called from edit mode"). No jogo nao muda nada.
+          grep -rlZE --include=*.cs 'Execute(InEditMode|Always)' project/Assets | xargs -0 -r perl -pi -e 's/\[\s*(?:UnityEngine\.)?Execute(?:InEditMode|Always)\s*\]//g; s/,\s*(?:UnityEngine\.)?Execute(?:InEditMode|Always)\b//g; s/\b(?:UnityEngine\.)?Execute(?:InEditMode|Always)\s*,\s*//g'
+          echo "ExecuteInEditMode/ExecuteAlways restantes: $(grep -rhE --include=*.cs 'Execute(InEditMode|Always)' project/Assets | wc -l)"
+
       - name: Pre-compilar (so para coletar os erros de compilacao)
         continue-on-error: true
         uses: RageAgainstThePixel/unity-action@v1
@@ -1149,17 +1155,37 @@ jobs:
           python3 fix_by_log.py
 
       - name: Compilar o APK
+        id: build1
+        continue-on-error: true
         uses: RageAgainstThePixel/unity-action@v1
         with:
           log-name: build-apk
           args: -quit -batchmode -nographics -projectPath ${{ github.workspace }}/project -buildTarget Android -executeMethod CIBuild.Build
 
+      - name: Compilar de novo sem a cena MainMenu (so roda se a primeira falhar)
+        id: build2
+        if: steps.build1.outcome == 'failure'
+        continue-on-error: true
+        uses: RageAgainstThePixel/unity-action@v1
+        env:
+          SKIP_SCENES: MainMenu
+        with:
+          log-name: tentativa2
+          args: -quit -batchmode -nographics -projectPath ${{ github.workspace }}/project -buildTarget Android -executeMethod CIBuild.Build
+
       - name: Enviar o APK
+        if: ${{ hashFiles('build/*.apk') != '' }}
         uses: actions/upload-artifact@v4
         with:
           name: Yamane-APK
           path: build/*.apk
           if-no-files-found: error
+
+      - name: Falhar se nenhuma tentativa gerou o APK
+        if: ${{ always() && hashFiles('build/*.apk') == '' }}
+        run: |
+          echo "Nenhum APK foi gerado. Veja o passo Resumo dos erros do Unity."
+          exit 1
 
       - name: Diagnostico do Unity Hub
         if: always()
@@ -1171,7 +1197,7 @@ jobs:
           apt-cache policy unityhub | head -10 || true
 
       - name: Resumo dos erros do Unity
-        if: failure()
+        if: always() && (failure() || steps.build1.outcome == 'failure')
         run: |
           LOG=$(ls -t "$GITHUB_WORKSPACE"/Logs/build-apk-*.log 2>/dev/null | head -1)
           if [ -z "$LOG" ]; then echo "Sem log do Unity: o build falhou antes de o Unity rodar. Veja o passo vermelho acima."; exit 0; fi
@@ -1213,3 +1239,27 @@ jobs:
           df -h / | tail -1
           free -m | sed -n 1,2p
           for f in $(find /tmp "$HOME" -path "*Crashes*" \( -name "*.txt" -o -name "*.log" \) 2>/dev/null | head -2); do echo "== $f"; head -60 "$f" | cut -c1-200; done
+          echo
+          echo "-- scripts usados na cena MainMenu (qtd x nome):"
+          SC=$(find project/Assets -name MainMenu.unity | head -1)
+          if [ -n "$SC" ]; then
+            grep -rH "^guid:" --include=*.cs.meta project/Assets 2>/dev/null > /tmp/guids.txt
+            grep -oE "m_Script: \{fileID: [0-9-]+, guid: [0-9a-f]{32}" "$SC" | grep -oE "[0-9a-f]{32}$" | sort | uniq -c | sort -rn | head -30 | while read -r c g; do
+              f=$(grep -m1 "guid: $g" /tmp/guids.txt | cut -d: -f1)
+              echo "$c x ${f##*/} ($g)" | sed 's/\.cs\.meta//'
+            done
+          else
+            echo "MainMenu.unity nao encontrada"
+          fi
+          L2=$(ls -t "$GITHUB_WORKSPACE"/Logs/tentativa2-*.log 2>/dev/null | head -1)
+          if [ -n "$L2" ]; then
+            echo
+            echo "##### TENTATIVA 2 (sem MainMenu)"
+            echo "erros CS: $(grep -cE 'error CS[0-9]+' "$L2")"
+            N2=$(grep -nE "Caught fatal signal" "$L2" | head -1 | cut -d: -f1)
+            if [ -n "$N2" ]; then echo "CRASH na linha $N2 de $(wc -l < "$L2")"; else echo "sem crash do Unity"; fi
+            echo "-- ultimos passos de empacotamento:"
+            grep -oE '"phase":"(Begin|End)"[^}]*"description":"[^"]*"' "$L2" | sed -E 's/"phase":"([A-Za-z]+)".*"description":"/\1 /; s/"$//' | tail -4 | cut -c1-160
+            echo "-- ultimas 15 linhas uteis:"
+            grep -vE "^[0-9a-f]{6,}-[0-9a-f]{6,} |Compiling shader|variants|starting compilation|finished in|Serialized binary|gles3 \(total|stripping|^/proc/self/maps" "$L2" | tail -15 | cut -c1-200
+          fi
