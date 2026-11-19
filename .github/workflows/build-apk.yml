@@ -1,7 +1,12 @@
-name: Build APK
+name: Detetive do crash
 
 on:
   workflow_dispatch:
+    inputs:
+      cena:
+        description: "Parte do nome da cena a investigar (ex.: Main Menu, Town, Restaurant)"
+        required: true
+        default: "Main Menu"
 
 permissions:
   contents: read
@@ -14,7 +19,7 @@ jobs:
       RELEASE_TAG: v1
       ZIP_NAME: ProjetoUnity.zip
       APP_ID: com.kaiishimeji.yamaneslovelife
-      INITIAL_SKIP: Scenes/MainMenu.unity
+      INITIAL_SKIP: ""
     steps:
       - name: Liberar espaco no disco
         run: |
@@ -1020,6 +1025,143 @@ jobs:
           grep -rlZE --include=*.cs 'Execute(InEditMode|Always)' project/Assets | xargs -0 -r perl -pi -e 's/\[\s*(?:UnityEngine\.)?Execute(?:InEditMode|Always)\s*\]//g; s/,\s*(?:UnityEngine\.)?Execute(?:InEditMode|Always)\b//g; s/\b(?:UnityEngine\.)?Execute(?:InEditMode|Always)\s*,\s*//g'
           echo "ExecuteInEditMode/ExecuteAlways restantes: $(grep -rhE --include=*.cs 'Execute(InEditMode|Always)' project/Assets | wc -l)"
 
+          # 10) Dados "assados" de iluminacao e oclusao exportados pelo AssetRipper. O Unity travou ao empacotar
+          #     quase todas as cenas 3D (so a CreditScene passou), e todas referenciam esses arquivos. Solta a referencia.
+          echo "Cenas com LightingData/OcclusionCullingData antes: $(grep -rlE --include=*.unity 'm_(OcclusionCullingData|LightingDataAsset): \{fileID: [1-9]' project/Assets | wc -l)"
+          find project/Assets -name '*.unity' -print0 | xargs -0 -r perl -pi -e 's/(m_OcclusionCullingData:)\s*\{[^}\n]*\}/$1 {fileID: 0}/; s/(m_LightingDataAsset:)\s*\{[^}\n]*\}/$1 {fileID: 0}/'
+          echo "Cenas com LightingData/OcclusionCullingData depois: $(grep -rlE --include=*.unity 'm_(OcclusionCullingData|LightingDataAsset): \{fileID: [1-9]' project/Assets | wc -l)"
+
+      - name: Criar ferramenta de diagnostico (Detective.cs)
+        run: |
+          mkdir -p project/Assets/Editor
+          cat > project/Assets/Editor/Detective.cs <<'CSEOF'
+          using System;
+          using System.IO;
+          using System.Linq;
+          using System.Text;
+          using System.Collections.Generic;
+          using UnityEditor;
+          using UnityEditor.SceneManagement;
+          using UnityEngine;
+
+          // Ferramenta de diagnostico: exporta (sem montar APK) uma cena podada para descobrir
+          // qual objeto derruba o Unity na hora de empacotar.
+          public static class Detective
+          {
+              static string Env(string k, string d)
+              {
+                  string v = Environment.GetEnvironmentVariable(k);
+                  return string.IsNullOrEmpty(v) ? d : v;
+              }
+
+              static int[] ParsePath(string s)
+              {
+                  if (string.IsNullOrEmpty(s)) return new int[0];
+                  return s.Split('/').Select(x => int.Parse(x)).ToArray();
+              }
+
+              static List<GameObject> Children(GameObject go)
+              {
+                  List<GameObject> l = new List<GameObject>();
+                  for (int i = 0; i < go.transform.childCount; i++) l.Add(go.transform.GetChild(i).gameObject);
+                  return l;
+              }
+
+              public static void Probe()
+              {
+                  string ws = Env("GITHUB_WORKSPACE", ".");
+                  string scenePath = Env("PROBE_SCENE", "");
+                  int[] path = ParsePath(Env("PROBE_PATH", ""));
+                  int lo = int.Parse(Env("PROBE_LO", "0"));
+                  int hi = int.Parse(Env("PROBE_HI", "1000000"));
+                  string info = Path.Combine(ws, "probe_info.txt");
+
+                  // Mesmas configuracoes do build real, mas com Mono e exportando o projeto (rapido, sem IL2CPP/Gradle)
+                  PlayerSettings.SetApplicationIdentifier(BuildTargetGroup.Android, "com.probe.test");
+                  PlayerSettings.Android.minSdkVersion = AndroidSdkVersions.AndroidApiLevel22;
+                  PlayerSettings.SetScriptingBackend(BuildTargetGroup.Android, ScriptingImplementation.Mono2x);
+                  PlayerSettings.Android.targetArchitectures = AndroidArchitecture.ARMv7;
+                  PlayerSettings.SetUseDefaultGraphicsAPIs(BuildTarget.Android, false);
+                  PlayerSettings.SetGraphicsAPIs(BuildTarget.Android, new UnityEngine.Rendering.GraphicsDeviceType[] { UnityEngine.Rendering.GraphicsDeviceType.OpenGLES3 });
+                  PlayerSettings.SetManagedStrippingLevel(BuildTargetGroup.Android, ManagedStrippingLevel.Disabled);
+                  EditorUserBuildSettings.exportAsGoogleAndroidProject = true;
+                  EditorUserBuildSettings.buildAppBundle = false;
+
+                  var sc = EditorSceneManager.OpenScene(scenePath, OpenSceneMode.Single);
+                  List<GameObject> level = sc.GetRootGameObjects().ToList();
+                  string names = "";
+                  foreach (int idx in path)
+                  {
+                      if (idx < 0 || idx >= level.Count)
+                      {
+                          File.WriteAllText(info, "count=0\nname=indice invalido\n");
+                          EditorApplication.Exit(3);
+                          return;
+                      }
+                      for (int i = 0; i < level.Count; i++)
+                          if (i != idx) UnityEngine.Object.DestroyImmediate(level[i]);
+                      GameObject go = level[idx];
+                      names += "/" + go.name;
+                      level = Children(go);
+                  }
+                  File.WriteAllText(info, "count=" + level.Count + "\nname=" + names + "\n");
+                  for (int i = 0; i < level.Count; i++)
+                      if (i < lo || i >= hi) UnityEngine.Object.DestroyImmediate(level[i]);
+
+                  string temp = "Assets/__probe.unity";
+                  EditorSceneManager.SaveScene(sc, temp);
+
+                  string outDir = Path.Combine(ws, "build_probe");
+                  if (Directory.Exists(outDir)) Directory.Delete(outDir, true);
+                  var options = new BuildPlayerOptions
+                  {
+                      scenes = new string[] { temp },
+                      locationPathName = outDir,
+                      target = BuildTarget.Android,
+                      options = BuildOptions.None
+                  };
+                  var report = BuildPipeline.BuildPlayer(options);
+                  if (report.summary.result != UnityEditor.Build.Reporting.BuildResult.Succeeded)
+                      EditorApplication.Exit(1);
+              }
+
+              public static void Describe()
+              {
+                  string ws = Env("GITHUB_WORKSPACE", ".");
+                  string scenePath = Env("PROBE_SCENE", "");
+                  int[] path = ParsePath(Env("PROBE_PATH", ""));
+                  var sc = EditorSceneManager.OpenScene(scenePath, OpenSceneMode.Single);
+                  List<GameObject> level = sc.GetRootGameObjects().ToList();
+                  GameObject cur = null;
+                  string names = "";
+                  foreach (int idx in path)
+                  {
+                      if (idx < 0 || idx >= level.Count) break;
+                      cur = level[idx];
+                      names += "/" + cur.name;
+                      level = Children(cur);
+                  }
+                  StringBuilder sb = new StringBuilder();
+                  sb.AppendLine("objeto: " + names);
+                  if (cur != null)
+                  {
+                      foreach (Component c in cur.GetComponents<Component>())
+                          sb.AppendLine("componente: " + (c == null ? "(script ausente)" : c.GetType().Name));
+                      UnityEngine.Object[] deps = EditorUtility.CollectDependencies(new UnityEngine.Object[] { cur });
+                      HashSet<string> seen = new HashSet<string>();
+                      foreach (UnityEngine.Object d in deps)
+                      {
+                          if (d == null) continue;
+                          string ap = AssetDatabase.GetAssetPath(d);
+                          if (!string.IsNullOrEmpty(ap) && seen.Add(ap))
+                              sb.AppendLine("asset: " + ap + " (" + d.GetType().Name + ")");
+                      }
+                  }
+                  File.WriteAllText(Path.Combine(ws, "probe_describe.txt"), sb.ToString());
+              }
+          }
+          CSEOF
+
       - name: Pre-compilar (so para coletar os erros de compilacao)
         continue-on-error: true
         uses: RageAgainstThePixel/unity-action@v1
@@ -1155,222 +1297,115 @@ jobs:
           PYEOF
           python3 fix_by_log.py
 
-      - name: Criar script que descobre a cena que travou o Unity
+      - name: Detetive - achar o objeto que derruba o Unity
+        env:
+          CENA: ${{ github.event.inputs.cena }}
         run: |
-          cat > skip_scenes.py <<'PYEOF'
-          import os, re, sys, glob
+          UNITY="${UNITY_BIN:-$(ls /home/runner/Unity/Hub/Editor/*/Editor/Unity | head -1)}"
+          PROJ="$GITHUB_WORKSPACE/project"
+          CENA="${CENA:-Main Menu}"
+          SCENE=$(cd project && find Assets -name '*.unity' | grep -i -- "$CENA" | head -1)
+          if [ -z "$SCENE" ]; then
+            echo "Cena '$CENA' nao encontrada. Cenas do projeto:"
+            (cd project && find Assets -name '*.unity')
+            exit 1
+          fi
+          echo "Unity: $UNITY"
+          echo "Cena investigada: $SCENE"
+          mkdir -p "$GITHUB_WORKSPACE/Logs"
+          RESULT="$GITHUB_WORKSPACE/detective_result.txt"
+          : > "$RESULT"
+          N=0
+          CRASH=0
+          COUNT=0
+          NAMES=""
 
-          name, prev = sys.argv[1], sys.argv[2]
-          ws = os.environ["GITHUB_WORKSPACE"]
-          out = os.environ.get("GITHUB_OUTPUT")
+          run_probe() {
+            N=$((N+1))
+            rm -f "$GITHUB_WORKSPACE/probe_info.txt"
+            local lg="$GITHUB_WORKSPACE/Logs/probe-$N.log"
+            local code=0
+            PROBE_SCENE="$SCENE" PROBE_PATH="$1" PROBE_LO="$2" PROBE_HI="$3" timeout 30m "$UNITY" -quit -batchmode -nographics -projectPath "$PROJ" -buildTarget Android -executeMethod Detective.Probe -logFile "$lg" >/dev/null 2>&1 || code=$?
+            COUNT=$(grep -m1 '^count=' "$GITHUB_WORKSPACE/probe_info.txt" 2>/dev/null | cut -d= -f2)
+            NAMES=$(grep -m1 '^name=' "$GITHUB_WORKSPACE/probe_info.txt" 2>/dev/null | cut -d= -f2-)
+            COUNT=${COUNT:-0}
+            local label
+            if grep -q "Caught fatal signal" "$lg" 2>/dev/null; then
+              CRASH=1; label="TRAVOU"
+            elif [ "$code" -eq 0 ]; then
+              CRASH=0; label="OK"
+            else
+              CRASH=2; label="ERRO(codigo $code)"
+            fi
+            echo "teste $N | manter filhos [$2,$3) de '${1:-raiz}' | $label | filhos no nivel: $COUNT | $NAMES" | tee -a "$RESULT"
+            if [ "$CRASH" -eq 2 ]; then
+              grep -E "error|Exception" "$lg" 2>/dev/null | grep -v "Destroy may not" | head -5 | cut -c1-220
+            fi
+          }
 
+          echo "== Teste 0: a cena inteira, sozinha, em build Mono"
+          run_probe "" 0 1000000
+          if [ "$CRASH" -ne 1 ]; then
+            echo "A cena inteira NAO travou neste teste (resultado=$CRASH; 0=OK, 2=erro). O crash depende de outra coisa (varias cenas juntas, IL2CPP, ARM64...)." | tee -a "$RESULT"
+            exit 0
+          fi
 
-          def emit(found, lst):
-              line = "found=%s\nlist=%s\n" % (found, lst)
-              if out:
-                  with open(out, "a", encoding="utf-8") as fh:
-                      fh.write(line)
-              print("saida:", found, "|", lst)
+          path=""
+          lo=0
+          hi=$COUNT
+          FOUND=""
+          STOP=0
+          while [ "$STOP" -eq 0 ]; do
+            if [ "$hi" -le "$lo" ]; then
+              echo "Nivel sem filhos para investigar em '${path:-raiz}'." | tee -a "$RESULT"
+              break
+            fi
+            while [ $((hi-lo)) -gt 1 ]; do
+              if [ "$N" -ge 40 ]; then echo "Limite de testes atingido." | tee -a "$RESULT"; STOP=1; break; fi
+              mid=$(( (lo+hi)/2 ))
+              run_probe "$path" "$lo" "$mid"
+              if [ "$CRASH" -eq 1 ]; then hi=$mid; continue; fi
+              if [ "$CRASH" -eq 2 ]; then echo "Erro no teste; parando." | tee -a "$RESULT"; STOP=1; break; fi
+              run_probe "$path" "$mid" "$hi"
+              if [ "$CRASH" -eq 1 ]; then lo=$mid; continue; fi
+              if [ "$CRASH" -eq 2 ]; then echo "Erro no teste; parando." | tee -a "$RESULT"; STOP=1; break; fi
+              echo "Nenhuma metade sozinha trava em '${path:-raiz}' [$lo,$hi): o crash precisa de varios objetos juntos." | tee -a "$RESULT"
+              STOP=1
+              break
+            done
+            [ "$STOP" -eq 1 ] && break
+            newpath="${path:+$path/}$lo"
+            run_probe "$newpath" 0 0
+            if [ "$CRASH" -eq 1 ]; then
+              FOUND="$newpath"
+              echo "CULPADO (o proprio objeto, sem filhos): $NAMES  [caminho $newpath]" | tee -a "$RESULT"
+              break
+            fi
+            if [ "$CRASH" -eq 2 ]; then echo "Erro no teste; parando." | tee -a "$RESULT"; break; fi
+            if [ "$COUNT" -eq 0 ]; then
+              echo "O objeto $NAMES nao tem filhos e nao travou sozinho: resultado inconsistente." | tee -a "$RESULT"
+              break
+            fi
+            path="$newpath"
+            lo=0
+            hi=$COUNT
+            echo "-> o culpado esta dentro de $NAMES ($COUNT filhos)" | tee -a "$RESULT"
+          done
 
+          if [ -n "$FOUND" ]; then
+            echo "== Descrevendo o culpado" | tee -a "$RESULT"
+            rm -f "$GITHUB_WORKSPACE/probe_describe.txt"
+            PROBE_SCENE="$SCENE" PROBE_PATH="$FOUND" timeout 20m "$UNITY" -quit -batchmode -nographics -projectPath "$PROJ" -buildTarget Android -executeMethod Detective.Describe -logFile "$GITHUB_WORKSPACE/Logs/describe.log" >/dev/null 2>&1 || true
+            if [ -f "$GITHUB_WORKSPACE/probe_describe.txt" ]; then
+              head -80 "$GITHUB_WORKSPACE/probe_describe.txt" | cut -c1-200 | tee -a "$RESULT"
+            else
+              echo "(nao consegui listar os componentes)" | tee -a "$RESULT"
+            fi
+          fi
+          echo "== Fim. Total de testes: $N" | tee -a "$RESULT"
 
-          logs = sorted(glob.glob(os.path.join(ws, "Logs", name + "-*.log")), key=os.path.getmtime)
-          if not logs:
-              print("sem log", name)
-              emit("false", prev)
-              sys.exit(0)
-          text = open(logs[-1], encoding="utf-8", errors="replace").read()
-
-          if "Caught fatal signal" not in text:
-              print("a falha nao foi um crash do Unity; nao vou pular cenas")
-              emit("false", prev)
-              sys.exit(0)
-
-          ev = re.findall(r'"phase":"(Begin|End)"[^}]*?"description":"Packaging assets - sharedassets(\d+)\.assets', text)
-          if not ev or ev[-1][0] != "Begin":
-              print("o ultimo passo de empacotamento nao ficou aberto; nao sei qual cena travou")
-              emit("false", prev)
-              sys.exit(0)
-          n = int(ev[-1][1])
-
-          es = open(os.path.join(ws, "project", "ProjectSettings", "EditorBuildSettings.asset"), encoding="utf-8", errors="replace").read()
-          scenes = [m.group(2) for m in re.finditer(r"enabled:\s*(\d)\s*\r?\n\s*path:\s*(.+?)\s*\r?\n", es) if m.group(1) == "1"]
-          tokens = [t.strip().replace(" ", "") for t in prev.split(",") if t.strip()]
-          remaining = [p for p in scenes if not any(t in p.replace(" ", "") for t in tokens)]
-          print("cenas no build anterior:", len(remaining), "| travou em sharedassets%d" % n)
-          if n >= len(remaining):
-              print("indice fora da lista; nao consegui mapear")
-              emit("false", prev)
-              sys.exit(0)
-          path = remaining[n]
-          print("cena que travou:", path)
-          emit("true", (prev + "," + path) if prev else path)
-          PYEOF
-
-      - name: Compilar o APK (tentativa 1)
-        id: build1
-        continue-on-error: true
-        uses: RageAgainstThePixel/unity-action@v1
-        env:
-          SKIP_SCENES: ${{ env.INITIAL_SKIP }}
-        with:
-          log-name: build-apk
-          args: -quit -batchmode -nographics -projectPath ${{ github.workspace }}/project -buildTarget Android -executeMethod CIBuild.Build
-
-      - name: Descobrir qual cena travou na tentativa 1
-        id: skip2
-        if: steps.build1.outcome == 'failure'
-        env:
-          PREV: ${{ env.INITIAL_SKIP }}
-        run: python3 skip_scenes.py build-apk "$PREV"
-
-      - name: Compilar o APK (tentativa 2, pulando a cena que travou)
-        id: build2
-        if: steps.skip2.outputs.found == 'true'
-        continue-on-error: true
-        uses: RageAgainstThePixel/unity-action@v1
-        env:
-          SKIP_SCENES: ${{ steps.skip2.outputs.list }}
-        with:
-          log-name: tentativa2
-          args: -quit -batchmode -nographics -projectPath ${{ github.workspace }}/project -buildTarget Android -executeMethod CIBuild.Build
-
-      - name: Descobrir qual cena travou na tentativa 2
-        id: skip3
-        if: steps.build2.outcome == 'failure'
-        env:
-          PREV: ${{ steps.skip2.outputs.list }}
-        run: python3 skip_scenes.py tentativa2 "$PREV"
-
-      - name: Compilar o APK (tentativa 3, pulando a cena que travou)
-        id: build3
-        if: steps.skip3.outputs.found == 'true'
-        continue-on-error: true
-        uses: RageAgainstThePixel/unity-action@v1
-        env:
-          SKIP_SCENES: ${{ steps.skip3.outputs.list }}
-        with:
-          log-name: tentativa3
-          args: -quit -batchmode -nographics -projectPath ${{ github.workspace }}/project -buildTarget Android -executeMethod CIBuild.Build
-
-      - name: Descobrir qual cena travou na tentativa 3
-        id: skip4
-        if: steps.build3.outcome == 'failure'
-        env:
-          PREV: ${{ steps.skip3.outputs.list }}
-        run: python3 skip_scenes.py tentativa3 "$PREV"
-
-      - name: Compilar o APK (tentativa 4, pulando a cena que travou)
-        id: build4
-        if: steps.skip4.outputs.found == 'true'
-        continue-on-error: true
-        uses: RageAgainstThePixel/unity-action@v1
-        env:
-          SKIP_SCENES: ${{ steps.skip4.outputs.list }}
-        with:
-          log-name: tentativa4
-          args: -quit -batchmode -nographics -projectPath ${{ github.workspace }}/project -buildTarget Android -executeMethod CIBuild.Build
-
-      - name: Enviar o APK
-        if: ${{ hashFiles('build/*.apk') != '' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: Yamane-APK
-          path: build/*.apk
-          if-no-files-found: error
-
-      - name: Avisar quais cenas ficaram de fora do APK
-        if: ${{ hashFiles('build/*.apk') != '' }}
-        env:
-          PULADAS: ${{ steps.skip4.outputs.list || steps.skip3.outputs.list || steps.skip2.outputs.list || env.INITIAL_SKIP }}
-        run: echo "ATENCAO - cenas que ficaram de fora do APK (travavam o Unity -> $PULADAS)"
-
-      - name: Falhar se nenhuma tentativa gerou o APK
-        if: ${{ always() && hashFiles('build/*.apk') == '' }}
-        run: |
-          echo "Nenhum APK foi gerado. Veja o passo Resumo dos erros do Unity."
-          exit 1
-
-      - name: Diagnostico do Unity Hub
+      - name: Resultado do detetive
         if: always()
         run: |
-          dpkg -l | grep -i unityhub || echo "pacote unityhub NAO instalado"
-          dpkg -L unityhub 2>/dev/null | head -40 || true
-          ls -la /opt || true
-          ls -la /opt/unityhub 2>/dev/null | head -30 || echo "sem /opt/unityhub"
-          apt-cache policy unityhub | head -10 || true
-
-      - name: Resumo dos erros do Unity
-        if: always() && (failure() || steps.build1.outcome == 'failure')
-        run: |
-          LOG=$(ls -t "$GITHUB_WORKSPACE"/Logs/build-apk-*.log 2>/dev/null | head -1)
-          if [ -z "$LOG" ]; then echo "Sem log do Unity: o build falhou antes de o Unity rodar. Veja o passo vermelho acima."; exit 0; fi
-          echo "Log: $LOG"
-          echo "--- total de erros CS: $(grep -cE 'error CS[0-9]+' "$LOG")  (cada erro aparece ~3x)"
-          grep -oE "error CS[0-9]+" "$LOG" | sort | uniq -c | sort -rn | head -15
-          echo "--- arquivos com mais erros:"
-          grep -E "error CS[0-9]+" "$LOG" | sed 's/^.*Assets\///; s/(.*//' | sort | uniq -c | sort -rn | head -8 | cut -c1-120
-          for code in $(grep -oE "error CS[0-9]+" "$LOG" | sort | uniq -c | sort -rn | awk '{print $3}'); do
-            echo
-            echo "##### $code - unicos: $(grep -E "error $code" "$LOG" | sed 's/^.*Assets\///' | sort -u | wc -l)"
-            grep -E "error $code" "$LOG" | sed 's/^.*Assets\///' | awk '!seen[$0]++' | head -4 | while IFS= read -r l; do
-              echo "$l" | cut -c1-200
-              rel=$(echo "$l" | sed -E 's/\([0-9]+,[0-9]+\).*//')
-              ln=$(echo "$l" | sed -E 's/^[^(]*\(([0-9]+),.*/\1/')
-              f="project/Assets/$rel"
-              if [ -f "$f" ]; then echo "   >> $(sed -n "${ln}p" "$f" | cut -c1-200)"; fi
-            done
-          done
-          F=$(grep -E "error CS1061" "$LOG" | sed 's/^.*Assets\///; s/(.*//' | head -1)
-          if [ -n "$F" ] && [ -f "project/Assets/$F" ]; then echo; echo "##### inicio de $F"; sed -n '1,40p' "project/Assets/$F" | cut -c1-160; fi
-          echo
-          echo "##### CONTEXTO DO CRASH (se houve)"
-          N=$(grep -nE "Caught fatal signal" "$LOG" | head -1 | cut -d: -f1)
-          if [ -n "$N" ]; then
-            echo "crash na linha $N de $(wc -l < "$LOG")"
-            echo "-- ultimas 20 linhas uteis antes do crash (sem shader e sem mapa de memoria):"
-            head -n "$N" "$LOG" | grep -vE "^[0-9a-f]{6,}-[0-9a-f]{6,} |Compiling shader|variants|starting compilation|finished in|Serialized binary|gles3 \(total|stripping|^/proc/self/maps" | tail -20 | cut -c1-200
-            echo "-- linhas DEPOIS do crash (pilha de chamadas, se houver):"
-            tail -n +"$N" "$LOG" | grep -vE "^[0-9a-f]{6,}-[0-9a-f]{6,} " | head -50 | cut -c1-200
-          fi
-          echo "-- ultimos passos de empacotamento (o ultimo Begin sem End e o culpado):"
-          grep -oE '"phase":"(Begin|End)"[^}]*"description":"[^"]*"' "$LOG" | sed -E 's/"phase":"([A-Za-z]+)".*"description":"/\1 /; s/"$//' | tail -6 | cut -c1-160
-          echo "-- cenas do build (indice = numero do sharedassetsN):"
-          grep -E "^\s+path:" project/ProjectSettings/EditorBuildSettings.asset 2>/dev/null | head -20 | nl -v0 | cut -c1-160
-          echo "-- ultimas fases do build:"
-          grep -nE "Build Player|BuildPlayer|Start importing|Packing|Compressing|il2cpp|IL2CPP|Bee|Gradle|gradle" "$LOG" | tail -12 | cut -c1-160
-          echo "-- recursos do servidor:"
-          df -h / | tail -1
-          free -m | sed -n 1,2p
-          for f in $(find /tmp "$HOME" -path "*Crashes*" \( -name "*.txt" -o -name "*.log" \) 2>/dev/null | head -2); do echo "== $f"; head -60 "$f" | cut -c1-200; done
-          echo
-          echo "-- cena Main Menu (a que derruba o Unity):"
-          SC=$(find project/Assets -name 'Main*Menu.unity' | head -1)
-          echo "arquivo: ${SC:-nao encontrado}"
-          if [ -n "$SC" ]; then
-            grep -rH "^guid:" --include=*.meta project/Assets 2>/dev/null > /tmp/guids_all.txt
-            grep -E "\.cs\.meta:" /tmp/guids_all.txt > /tmp/guids.txt
-            echo "-- scripts usados na cena (qtd x nome):"
-            grep -oE "m_Script: \{fileID: [0-9-]+, guid: [0-9a-f]{32}" "$SC" | grep -oE "[0-9a-f]{32}$" | sort | uniq -c | sort -rn | head -25 | while read -r c g; do
-              f=$(grep -m1 "guid: $g" /tmp/guids.txt | cut -d: -f1)
-              echo "$c x ${f##*/} ($g)" | sed 's/\.cs\.meta//'
-            done
-            grep -oE "guid: [0-9a-f]{32}" "$SC" | awk '{print $2}' | sort -u > /tmp/scene_guids.txt
-            grep -F -f /tmp/scene_guids.txt /tmp/guids_all.txt | sed -E 's/\.meta:guid: .*//' > /tmp/scene_assets.txt
-            echo "-- assets que a cena referencia, por tipo (qtd x extensao):"
-            awk -F. '{print tolower($NF)}' /tmp/scene_assets.txt | sort | uniq -c | sort -rn | head -15
-            echo "-- assets de tipos suspeitos:"
-            grep -iE '\.(asset|mp4|mov|webm|terrain|tree|exr|hdr|cubemap|flare|lighting|fbx|obj|playable|controller)$' /tmp/scene_assets.txt | sed 's#^project/Assets/##' | head -30 | cut -c1-140
-          fi
-          for T in 2 3 4; do
-            L2=$(ls -t "$GITHUB_WORKSPACE"/Logs/tentativa$T-*.log 2>/dev/null | head -1)
-            [ -n "$L2" ] || continue
-            echo
-            echo "##### TENTATIVA $T"
-            echo "erros CS: $(grep -cE 'error CS[0-9]+' "$L2")"
-            N2=$(grep -nE "Caught fatal signal" "$L2" | head -1 | cut -d: -f1)
-            if [ -n "$N2" ]; then echo "CRASH na linha $N2 de $(wc -l < "$L2")"; else echo "sem crash do Unity"; fi
-            echo "-- ultimos passos de empacotamento:"
-            grep -oE '"phase":"(Begin|End)"[^}]*"description":"[^"]*"' "$L2" | sed -E 's/"phase":"([A-Za-z]+)".*"description":"/\1 /; s/"$//' | tail -3 | cut -c1-160
-            echo "-- ultimas 12 linhas uteis:"
-            grep -vE "^[0-9a-f]{6,}-[0-9a-f]{6,} |Compiling shader|variants|starting compilation|finished in|Serialized binary|gles3 \(total|stripping|^/proc/self/maps" "$L2" | tail -12 | cut -c1-200
-          done
+          echo "=================== RESULTADO ==================="
+          cat detective_result.txt 2>/dev/null || echo "(sem resultado: o detetive nao chegou a rodar)"
