@@ -20,7 +20,7 @@ jobs:
       APP_ID: com.kaiishimeji.yamaneslovelife
       # Cenas que FICAM (regex, sem diferenciar maiuscula/minuscula, testada no nome do arquivo .unity).
       # A ordem importa: a primeira da lista vira a cena inicial do jogo.
-      KEEP_SCENES: bedroom|quarto
+      KEEP_SCENES: AyanoHouse
     steps:
       - name: Liberar espaco no disco
         run: |
