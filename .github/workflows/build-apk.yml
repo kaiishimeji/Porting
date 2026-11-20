@@ -20,7 +20,7 @@ jobs:
       APP_ID: com.kaiishimeji.yamaneslovelife
       # Cenas que FICAM (regex, sem diferenciar maiuscula/minuscula, testada no nome do arquivo .unity).
       # A ordem importa: a primeira da lista vira a cena inicial do jogo.
-      KEEP_SCENES: bedroom|quarto|school|escola
+      KEEP_SCENES: ayanohouse|school
     steps:
       - name: Liberar espaco no disco
         run: |
@@ -152,7 +152,7 @@ jobs:
 
           public static class CIBuild
           {
-              // Remove arvores/detalhes do Terrain (causam crash nativo ao empacotar sharedassets)
+              // Remove Terrain (arvores, detalhes, layers) e scripts quebrados (causam crash nativo ao empacotar sharedassets)
               static void LimparTerrenos(string[] scenes)
               {
                   foreach (string sp in scenes)
@@ -164,15 +164,21 @@ jobs:
                           foreach (Terrain t in Object.FindObjectsOfType<Terrain>())
                           {
                               TerrainData td = t.terrainData;
-                              Debug.Log("TERRAIN " + sp + " :: " + t.name + " td=" + (td == null ? "NULL" : td.name)
-                                  + (td == null ? "" : " arvoresProto=" + td.treePrototypes.Length + " arvoresInst=" + td.treeInstanceCount + " detalhes=" + td.detailPrototypes.Length));
-                              if (td == null) continue;
-                              td.treeInstances = new TreeInstance[0];
-                              td.treePrototypes = new TreePrototype[0];
-                              td.detailPrototypes = new DetailPrototype[0];
-                              EditorUtility.SetDirty(td);
+                              if (td != null)
+                              {
+                                  td.treeInstances = new TreeInstance[0];
+                                  td.treePrototypes = new TreePrototype[0];
+                                  td.detailPrototypes = new DetailPrototype[0];
+                                  td.terrainLayers = new TerrainLayer[0];
+                                  EditorUtility.SetDirty(td);
+                              }
+                              var col = t.GetComponent<TerrainCollider>();
+                              if (col != null) Object.DestroyImmediate(col);
+                              Object.DestroyImmediate(t);
                               mudou = true;
                           }
+                          foreach (GameObject go in Object.FindObjectsOfType<GameObject>())
+                              GameObjectUtility.RemoveMonoBehavioursWithMissingScript(go);
                           if (mudou)
                           {
                               EditorSceneManager.MarkSceneDirty(sc);
