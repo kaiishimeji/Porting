@@ -147,10 +147,43 @@ jobs:
           using System.IO;
           using System.Linq;
           using UnityEditor;
+          using UnityEditor.SceneManagement;
           using UnityEngine;
 
           public static class CIBuild
           {
+              // Remove arvores/detalhes do Terrain (causam crash nativo ao empacotar sharedassets)
+              static void LimparTerrenos(string[] scenes)
+              {
+                  foreach (string sp in scenes)
+                  {
+                      try
+                      {
+                          var sc = EditorSceneManager.OpenScene(sp, OpenSceneMode.Single);
+                          bool mudou = false;
+                          foreach (Terrain t in Object.FindObjectsOfType<Terrain>())
+                          {
+                              TerrainData td = t.terrainData;
+                              Debug.Log("TERRAIN " + sp + " :: " + t.name + " td=" + (td == null ? "NULL" : td.name)
+                                  + (td == null ? "" : " arvoresProto=" + td.treePrototypes.Length + " arvoresInst=" + td.treeInstanceCount + " detalhes=" + td.detailPrototypes.Length));
+                              if (td == null) continue;
+                              td.treeInstances = new TreeInstance[0];
+                              td.treePrototypes = new TreePrototype[0];
+                              td.detailPrototypes = new DetailPrototype[0];
+                              EditorUtility.SetDirty(td);
+                              mudou = true;
+                          }
+                          if (mudou)
+                          {
+                              EditorSceneManager.MarkSceneDirty(sc);
+                              EditorSceneManager.SaveScene(sc);
+                              AssetDatabase.SaveAssets();
+                          }
+                      }
+                      catch (System.Exception e) { Debug.LogWarning("LimparTerrenos falhou: " + e.Message); }
+                  }
+              }
+
               public static void Build()
               {
                   string appId = System.Environment.GetEnvironmentVariable("APP_ID");
@@ -210,6 +243,7 @@ jobs:
                       scenes = AssetDatabase.FindAssets("t:Scene").Select(AssetDatabase.GUIDToAssetPath).Where(p => p.StartsWith("Assets/")).ToArray();
                   }
                   Debug.Log("Cenas no build: " + scenes.Length);
+                  LimparTerrenos(scenes);
 
                   string outDir = Path.Combine(workspace, "build");
                   Directory.CreateDirectory(outDir);
@@ -1099,6 +1133,14 @@ jobs:
           grep -rlZE --include=*.cs 'Execute(InEditMode|Always)' project/Assets | xargs -0 -r perl -pi -e 's/\[\s*(?:UnityEngine\.)?Execute(?:InEditMode|Always)\s*\]//g; s/,\s*(?:UnityEngine\.)?Execute(?:InEditMode|Always)\b//g; s/\b(?:UnityEngine\.)?Execute(?:InEditMode|Always)\s*,\s*//g'
           echo "ExecuteInEditMode/ExecuteAlways restantes: $(grep -rhE --include=*.cs 'Execute(InEditMode|Always)' project/Assets | wc -l)"
 
+      - name: Restaurar cache da Library (importacao do Unity)
+        uses: actions/cache/restore@v4
+        with:
+          path: project/Library
+          key: library-${{ env.RELEASE_TAG }}-v1-${{ github.run_id }}
+          restore-keys: |
+            library-${{ env.RELEASE_TAG }}-v1-
+
       - name: Pre-compilar (so para coletar os erros de compilacao)
         continue-on-error: true
         uses: RageAgainstThePixel/unity-action@v1
@@ -1239,6 +1281,13 @@ jobs:
         with:
           log-name: build-apk
           args: -quit -batchmode -nographics -projectPath ${{ github.workspace }}/project -buildTarget Android -executeMethod CIBuild.Build
+
+      - name: Salvar cache da Library (mesmo se o build falhar)
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: project/Library
+          key: library-${{ env.RELEASE_TAG }}-v1-${{ github.run_id }}
 
       - name: Enviar o APK
         uses: actions/upload-artifact@v4
