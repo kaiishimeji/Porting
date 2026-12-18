@@ -146,12 +146,191 @@ jobs:
           cat > project/Assets/Editor/CIBuild.cs <<'EOF'
           using System.IO;
           using System.Linq;
+          using System.Text;
           using UnityEditor;
           using UnityEditor.SceneManagement;
           using UnityEngine;
 
           public static class CIBuild
           {
+              // ---------------------------------------------------------------
+              // DIAGNOSTICO: cada linha "##VAL##" e gravada ANTES de mexer no item.
+              // Se o Unity cair (crash nativo), a ULTIMA linha ##VAL## do log e o culpado.
+              // Linhas "##PROBLEMA##" sao problemas encontrados sem crash.
+              // ---------------------------------------------------------------
+              static int probs;
+
+              static void P(string s)
+              {
+                  probs++;
+                  Debug.Log("##PROBLEMA## " + s);
+              }
+
+              static string Caminho(Transform t)
+              {
+                  StringBuilder sb = new StringBuilder(t.name);
+                  while (t.parent != null)
+                  {
+                      t = t.parent;
+                      sb.Insert(0, t.name + "/");
+                  }
+                  return sb.ToString();
+              }
+
+              static void Probe(Object o, string quem)
+              {
+                  try { EditorJsonUtility.ToJson(o); }
+                  catch (System.Exception e) { P("falha ao serializar " + quem + ": " + e.Message); }
+              }
+
+              static void CheckMat(Material m, string quem)
+              {
+                  if (m == null) { P("material NULO em " + quem); return; }
+                  if (m.shader == null) { P("material sem shader: " + m.name + " em " + quem); return; }
+                  if (m.shader.name.Contains("InternalErrorShader")) P("material com shader quebrado (rosa): " + m.name + " em " + quem);
+              }
+
+              public static void Validate()
+              {
+                  foreach (LogType lt in System.Enum.GetValues(typeof(LogType)))
+                      PlayerSettings.SetStackTraceLogType(lt, StackTraceLogType.None);
+
+                  string[] scenes = EditorBuildSettings.scenes.Where(x => x.enabled && File.Exists(x.path)).Select(x => x.path).ToArray();
+                  foreach (string sp in scenes)
+                  {
+                      Debug.Log("##VAL## cena " + sp);
+                      EditorSceneManager.OpenScene(sp, OpenSceneMode.Single);
+
+                      // 1) Objetos e componentes da cena
+                      GameObject[] gos = Resources.FindObjectsOfTypeAll<GameObject>();
+                      for (int g = 0; g < gos.Length; g++)
+                      {
+                          GameObject go = gos[g];
+                          if (go == null || EditorUtility.IsPersistent(go) || !go.scene.IsValid()) continue;
+                          string gp = Caminho(go.transform);
+                          Component[] cs = go.GetComponents<Component>();
+                          for (int i = 0; i < cs.Length; i++)
+                          {
+                              Component c = cs[i];
+                              if (c == null) { P("SCRIPT FALTANDO (componente nulo) em " + gp); continue; }
+                              Debug.Log("##VAL## objeto " + gp + " :: " + c.GetType().Name);
+                              Probe(c, gp + " :: " + c.GetType().Name);
+
+                              SkinnedMeshRenderer smr = c as SkinnedMeshRenderer;
+                              if (smr != null)
+                              {
+                                  Mesh m = smr.sharedMesh;
+                                  int bp = m == null ? 0 : m.bindposes.Length;
+                                  int bn = smr.bones == null ? 0 : smr.bones.Length;
+                                  if (m == null) P("SkinnedMeshRenderer SEM MESH em " + gp);
+                                  else if (bp != bn || bp == 0) P("SkinnedMeshRenderer com bones=" + bn + " bindposes=" + bp + " mesh=" + m.name + " em " + gp);
+                                  for (int k = 0; k < smr.sharedMaterials.Length; k++) CheckMat(smr.sharedMaterials[k], gp);
+                                  continue;
+                              }
+                              MeshCollider mc = c as MeshCollider;
+                              if (mc != null && mc.sharedMesh == null) P("MeshCollider SEM MESH em " + gp);
+                              MeshFilter mf = c as MeshFilter;
+                              if (mf != null && mf.sharedMesh == null && go.GetComponent<MeshRenderer>() != null) P("MeshFilter SEM MESH em " + gp);
+                              Projector pj = c as Projector;
+                              if (pj != null) P("Projector (valores absurdos: near=" + pj.nearClipPlane + " size=" + pj.orthographicSize + ") em " + gp);
+                              Renderer r = c as Renderer;
+                              if (r != null)
+                              {
+                                  Material[] ms = r.sharedMaterials;
+                                  for (int k = 0; k < ms.Length; k++) CheckMat(ms[k], gp);
+                              }
+                          }
+                      }
+
+                      // 2) Assets de que a cena depende (malhas, texturas, materiais, terrenos...)
+                      string[] deps = AssetDatabase.GetDependencies(sp, true);
+                      Debug.Log("##VAL## dependencias: " + deps.Length);
+                      int cnt = 0;
+                      for (int d = 0; d < deps.Length; d++)
+                      {
+                          string dp = deps[d];
+                          if (!dp.StartsWith("Assets/") || dp.EndsWith(".cs") || dp.EndsWith(".dll") || dp.EndsWith(".unity")) continue;
+                          Debug.Log("##VAL## asset " + dp);
+                          Object[] objs = AssetDatabase.LoadAllAssetsAtPath(dp);
+                          for (int i = 0; i < objs.Length; i++)
+                          {
+                              Object o = objs[i];
+                              if (o == null) continue;
+                              Mesh me = o as Mesh;
+                              if (me != null)
+                              {
+                                  if (me.vertexCount == 0 && me.subMeshCount > 0) P("MESH SEM VERTICES: " + dp);
+                                  Probe(me, dp);
+                                  continue;
+                              }
+                              Material mt = o as Material;
+                              if (mt != null) { CheckMat(mt, dp); Probe(mt, dp); continue; }
+                              Texture2D t2 = o as Texture2D;
+                              if (t2 != null) { if (t2.width == 0 || t2.height == 0) P("TEXTURA 0x0: " + dp); continue; }
+                              if (o is TerrainData || o is RuntimeAnimatorController || o is Avatar) Probe(o, dp);
+                          }
+                          cnt++;
+                          if (cnt % 200 == 0) EditorUtility.UnloadUnusedAssetsImmediate();
+                      }
+                  }
+                  Debug.Log("##VAL## CONCLUIDA problemas=" + probs);
+              }
+
+              // Corrige o que costuma causar crash nativo ao empacotar a cena
+              static void CorrigirCena(string[] scenes)
+              {
+                  foreach (string sp in scenes)
+                  {
+                      try
+                      {
+                          var sc = EditorSceneManager.OpenScene(sp, OpenSceneMode.Single);
+                          bool mudou = false;
+                          foreach (SkinnedMeshRenderer smr in Resources.FindObjectsOfTypeAll<SkinnedMeshRenderer>())
+                          {
+                              if (smr == null || EditorUtility.IsPersistent(smr) || !smr.gameObject.scene.IsValid()) continue;
+                              Mesh m = smr.sharedMesh;
+                              int bp = m == null ? 0 : m.bindposes.Length;
+                              int bn = smr.bones == null ? 0 : smr.bones.Length;
+                              if (m != null && bp > 0 && bp == bn) continue;
+                              Debug.Log("SMR ruim: " + smr.name + " mesh=" + (m == null ? "NULL" : m.name) + " bp=" + bp + " bones=" + bn);
+                              GameObject go = smr.gameObject;
+                              Material[] mats = smr.sharedMaterials;
+                              bool en = smr.enabled;
+                              Object.DestroyImmediate(smr);
+                              if (m != null)
+                              {
+                                  MeshFilter mf = go.GetComponent<MeshFilter>();
+                                  if (mf == null) mf = go.AddComponent<MeshFilter>();
+                                  mf.sharedMesh = m;
+                                  MeshRenderer mr = go.AddComponent<MeshRenderer>();
+                                  mr.sharedMaterials = mats;
+                                  mr.enabled = en;
+                              }
+                              mudou = true;
+                          }
+                          foreach (MeshCollider mc in Resources.FindObjectsOfTypeAll<MeshCollider>())
+                          {
+                              if (mc == null || EditorUtility.IsPersistent(mc) || !mc.gameObject.scene.IsValid()) continue;
+                              if (mc.sharedMesh == null) { Debug.Log("MeshCollider sem mesh removido: " + mc.name); Object.DestroyImmediate(mc); mudou = true; }
+                          }
+                          foreach (Projector pj in Resources.FindObjectsOfTypeAll<Projector>())
+                          {
+                              if (pj == null || EditorUtility.IsPersistent(pj) || !pj.gameObject.scene.IsValid()) continue;
+                              Debug.Log("Projector removido: " + pj.name);
+                              Object.DestroyImmediate(pj);
+                              mudou = true;
+                          }
+                          if (mudou)
+                          {
+                              EditorSceneManager.MarkSceneDirty(sc);
+                              EditorSceneManager.SaveScene(sc);
+                              AssetDatabase.SaveAssets();
+                          }
+                      }
+                      catch (System.Exception e) { Debug.LogWarning("CorrigirCena falhou: " + e.Message); }
+                  }
+              }
+
               // Remove arvores/detalhes do Terrain (causam crash nativo ao empacotar sharedassets)
               static void LimparTerrenos(string[] scenes)
               {
@@ -244,6 +423,7 @@ jobs:
                   }
                   Debug.Log("Cenas no build: " + scenes.Length);
                   LimparTerrenos(scenes);
+                  CorrigirCena(scenes);
 
                   string outDir = Path.Combine(workspace, "build");
                   Directory.CreateDirectory(outDir);
@@ -1276,6 +1456,35 @@ jobs:
           PYEOF
           python3 fix_by_log.py
 
+      - name: DIAGNOSTICO - validar a cena (acha o objeto exato que quebra)
+        continue-on-error: true
+        uses: RageAgainstThePixel/unity-action@v1
+        with:
+          log-name: validate
+          args: -quit -batchmode -nographics -projectPath ${{ github.workspace }}/project -buildTarget Android -executeMethod CIBuild.Validate
+
+      - name: DIAGNOSTICO - mostrar resultado da validacao
+        if: always()
+        run: |
+          VLOG=$(ls -t "$GITHUB_WORKSPACE"/Logs/validate-*.log 2>/dev/null | head -1)
+          {
+            echo "## DIAGNOSTICO DA CENA"
+            if [ -z "$VLOG" ]; then
+              echo "Sem log de validacao (o Unity nem chegou a rodar a validacao)."
+            else
+              echo "Log: \`$(basename "$VLOG")\`"
+              if grep -aq '##VAL## CONCLUIDA' "$VLOG"; then
+                echo "Validacao terminou SEM crash. $(grep -a '##VAL## CONCLUIDA' "$VLOG" | tail -1 | sed 's/^.*##VAL## //')"
+              else
+                echo "**A VALIDACAO CRASHOU. O ULTIMO ITEM TESTADO (CULPADO) FOI:**"
+                grep -a '##VAL##' "$VLOG" | tail -3 | sed 's/^.*##VAL## /  - /'
+              fi
+              echo
+              echo "### Problemas encontrados (sem crash):"
+              grep -a '##PROBLEMA##' "$VLOG" | sed 's/^.*##PROBLEMA## /  - /' | awk '!seen[$0]++' | head -60
+            fi
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: Compilar o APK (Mono)
         uses: RageAgainstThePixel/unity-action@v1
         with:
@@ -1304,6 +1513,8 @@ jobs:
           LOG=$(ls -t "$GITHUB_WORKSPACE"/Logs/build-apk-*.log 2>/dev/null | head -1)
           if [ -z "$LOG" ]; then echo "Sem log do Unity: o build falhou antes de o Unity rodar. Veja o passo vermelho acima."; exit 0; fi
           echo "Log: $LOG"
+          echo "===== CORRECOES APLICADAS NA CENA ====="
+          grep -aE '^(SMR ruim:|MeshCollider sem mesh removido:|Projector removido:|TERRAIN )' "$LOG" | awk '!seen[$0]++' | head -40 | cut -c1-200
           echo "--- total de erros CS: $(grep -cE 'error CS[0-9]+' "$LOG")  (cada erro aparece ~3x)"
           grep -oE "error CS[0-9]+" "$LOG" | sort | uniq -c | sort -rn | head -15
           echo "--- arquivos com mais erros:"
@@ -1328,6 +1539,8 @@ jobs:
             echo "crash na linha $N de $(wc -l < "$LOG")"
             echo "-- ultimas 20 linhas uteis antes do crash (sem shader e sem mapa de memoria):"
             head -n "$N" "$LOG" | grep -vE "^[0-9a-f]{6,}-[0-9a-f]{6,} |Compiling shader|variants|starting compilation|finished in|Serialized binary|gles3 \(total|stripping|^/proc/self/maps" | tail -20 | cut -c1-200
+            echo "-- pilha de chamadas do crash (Obtained/stack frames), se houver:"
+            grep -a -A40 -E "Obtained [0-9]+ stack frames" "$LOG" | head -60 | cut -c1-200
             echo "-- linhas DEPOIS do crash (pilha de chamadas, se houver):"
             tail -n +"$N" "$LOG" | grep -vE "^[0-9a-f]{6,}-[0-9a-f]{6,} " | head -50 | cut -c1-200
           fi
