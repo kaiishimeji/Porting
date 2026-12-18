@@ -276,6 +276,35 @@ jobs:
                   Debug.Log("##VAL## CONCLUIDA problemas=" + probs);
               }
 
+              // Materiais sem shader (m_Shader: {fileID: 0}) viram rosa e podem derrubar o empacotamento.
+              // Troca por Legacy Shaders/Diffuse (o MobileFixer troca por toon em jogo, mantendo a textura).
+              static void CorrigirMateriais()
+              {
+                  try
+                  {
+                      Shader fb = Shader.Find("Legacy Shaders/Diffuse");
+                      if (fb == null) fb = Shader.Find("Mobile/Diffuse");
+                      if (fb == null) { Debug.LogWarning("Shader de reserva nao encontrado"); return; }
+                      string[] guids = AssetDatabase.FindAssets("t:Material", new[] { "Assets" });
+                      int n = 0;
+                      for (int i = 0; i < guids.Length; i++)
+                      {
+                          string p = AssetDatabase.GUIDToAssetPath(guids[i]);
+                          Material m = AssetDatabase.LoadAssetAtPath<Material>(p);
+                          if (m == null) continue;
+                          if (m.shader != null && !m.shader.name.Contains("InternalErrorShader")) continue;
+                          m.shader = fb;
+                          if (m.name.IndexOf("grass", System.StringComparison.OrdinalIgnoreCase) >= 0 && m.HasProperty("_Color"))
+                              m.SetColor("_Color", new Color(0.36f, 0.55f, 0.25f, 1f));
+                          EditorUtility.SetDirty(m);
+                          n++;
+                          Debug.Log("##CORRECAO## material sem shader trocado: " + p);
+                      }
+                      AssetDatabase.SaveAssets();
+                      Debug.Log("##CORRECAO## materiais corrigidos: " + n);
+                  }
+                  catch (System.Exception e) { Debug.LogWarning("CorrigirMateriais falhou: " + e.Message); }
+              }
               // Corrige o que costuma causar crash nativo ao empacotar a cena
               static void CorrigirCena(string[] scenes)
               {
@@ -292,6 +321,20 @@ jobs:
                               int bp = m == null ? 0 : m.bindposes.Length;
                               int bn = smr.bones == null ? 0 : smr.bones.Length;
                               if (m != null && bp > 0 && bp == bn) continue;
+                              if (m != null && bp == 0)
+                              {
+                                  // malha com pesos de osso mas sem bindposes: o empacotador do Unity quebra nela
+                                  try
+                                  {
+                                      if (m.boneWeights != null && m.boneWeights.Length > 0)
+                                      {
+                                          m.boneWeights = new BoneWeight[0];
+                                          EditorUtility.SetDirty(m);
+                                          Debug.Log("##CORRECAO## pesos de osso removidos da malha " + m.name);
+                                      }
+                                  }
+                                  catch (System.Exception e) { Debug.LogWarning("limpar boneWeights " + m.name + ": " + e.Message); }
+                              }
                               Debug.Log("SMR ruim: " + smr.name + " mesh=" + (m == null ? "NULL" : m.name) + " bp=" + bp + " bones=" + bn);
                               GameObject go = smr.gameObject;
                               Material[] mats = smr.sharedMaterials;
@@ -312,6 +355,17 @@ jobs:
                           {
                               if (mc == null || EditorUtility.IsPersistent(mc) || !mc.gameObject.scene.IsValid()) continue;
                               if (mc.sharedMesh == null) { Debug.Log("MeshCollider sem mesh removido: " + mc.name); Object.DestroyImmediate(mc); mudou = true; }
+                          }
+                          foreach (MeshFilter mf0 in Resources.FindObjectsOfTypeAll<MeshFilter>())
+                          {
+                              if (mf0 == null || EditorUtility.IsPersistent(mf0) || !mf0.gameObject.scene.IsValid()) continue;
+                              if (mf0.sharedMesh != null) continue;
+                              MeshRenderer mr0 = mf0.GetComponent<MeshRenderer>();
+                              if (mr0 == null) continue;
+                              Debug.Log("##CORRECAO## MeshFilter/MeshRenderer sem malha removidos: " + mf0.name);
+                              Object.DestroyImmediate(mr0);
+                              Object.DestroyImmediate(mf0);
+                              mudou = true;
                           }
                           foreach (Projector pj in Resources.FindObjectsOfTypeAll<Projector>())
                           {
@@ -422,6 +476,7 @@ jobs:
                       scenes = AssetDatabase.FindAssets("t:Scene").Select(AssetDatabase.GUIDToAssetPath).Where(p => p.StartsWith("Assets/")).ToArray();
                   }
                   Debug.Log("Cenas no build: " + scenes.Length);
+                  CorrigirMateriais();
                   LimparTerrenos(scenes);
                   CorrigirCena(scenes);
 
@@ -1514,7 +1569,7 @@ jobs:
           if [ -z "$LOG" ]; then echo "Sem log do Unity: o build falhou antes de o Unity rodar. Veja o passo vermelho acima."; exit 0; fi
           echo "Log: $LOG"
           echo "===== CORRECOES APLICADAS NA CENA ====="
-          grep -aE '^(SMR ruim:|MeshCollider sem mesh removido:|Projector removido:|TERRAIN )' "$LOG" | awk '!seen[$0]++' | head -40 | cut -c1-200
+          grep -aE '(^(SMR ruim:|MeshCollider sem mesh removido:|Projector removido:|TERRAIN )|##CORRECAO##)' "$LOG" | awk '!seen[$0]++' | head -40 | cut -c1-200
           echo "--- total de erros CS: $(grep -cE 'error CS[0-9]+' "$LOG")  (cada erro aparece ~3x)"
           grep -oE "error CS[0-9]+" "$LOG" | sort | uniq -c | sort -rn | head -15
           echo "--- arquivos com mais erros:"
